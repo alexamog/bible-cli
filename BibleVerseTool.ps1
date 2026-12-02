@@ -2145,136 +2145,6 @@ function Show-BibleVerseNotes {
 # bible - the chapter reader
 # ------------------------------------------------------------
 
-# ------------------------------------------------------------
-# Personal Learning integration (`bible today`)
-#
-# Personal Learning (school.py) keeps the daily read-through plan: where you
-# are in the Old and New Testament and how many chapters a day. `bible today`
-# asks it for today's chapters, opens each one in the reader below, and when
-# you're done offers to log exactly the chapters you read. Nothing is stored
-# here; school.py owns the progress. Point $env:PERSONAL_LEARNING at the
-# folder holding school.py if it isn't in Documents\Personal Learning or
-# Documents\Fake class.
-# ------------------------------------------------------------
-
-function Get-PersonalLearningPath {
-    $candidates = @($env:PERSONAL_LEARNING,
-                    (Join-Path $HOME "Documents\Personal Learning"),
-                    (Join-Path $HOME "Documents\Fake class")) | Where-Object { $_ }
-    foreach ($c in $candidates) {
-        if (Test-Path (Join-Path $c "school.py")) { return $c }
-    }
-    return $null
-}
-
-function Invoke-PersonalLearning {
-    param([string[]]$Arguments)
-    $school = Get-PersonalLearningPath
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $school -or -not $py) { return $null }
-    $old = [Console]::OutputEncoding
-    try {
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        & $py.Source (Join-Path $school "school.py") @Arguments
-    } finally {
-        [Console]::OutputEncoding = $old
-    }
-}
-
-function Invoke-BibleToday {
-    $layout = Get-BibleLayout
-    if (-not (Get-PersonalLearningPath)) {
-        Write-Host ""
-        Write-BibleNote -Layout $layout -Color 'Warn' -Text ("Personal Learning wasn't found. Set `$env:PERSONAL_LEARNING " +
-                                                            "to the folder that contains school.py.")
-        Write-Host ""
-        return
-    }
-
-    $raw = (Invoke-PersonalLearning @("read", "--plan")) -join ""
-    try   { $plan = $raw | ConvertFrom-Json }
-    catch { $plan = $null }
-    if (-not $plan) {
-        Write-Host ""
-        Write-BibleNote -Layout $layout -Color 'Warn' -Text "Couldn't read today's plan from Personal Learning."
-        Write-Host ""
-        return
-    }
-
-    $chapters = @($plan.chapters)
-    if ($chapters.Count -eq 0) {
-        Write-Host ""
-        Write-BibleNote -Layout $layout -Text "Nothing left in your read-through - you've finished the whole Bible."
-        Write-Host ""
-        return
-    }
-
-    $read = New-Object System.Collections.Generic.List[object]
-    foreach ($c in $chapters) {
-        Clear-Host
-        $layout = Get-BibleLayout
-        Write-BibleHeader -Title "Today's reading" -Note $plan.label -Layout $layout
-        foreach ($x in $chapters) {
-            $mark = if ($read.Contains($x)) { "done " } elseif ($x -eq $c) { "next " } else { "     " }
-            $color = if ($read.Contains($x)) { 'Muted' } elseif ($x -eq $c) { 'Accent' } else { 'Body' }
-            Write-BibleStyled ($layout.Pad + $mark + $x.ref) -Color $color
-        }
-        $g = if ($plan.guide) { $plan.guide.PSObject.Properties[$c.ref] } else { $null }
-        if ($g) {
-            # Personal Learning comprehension guide: read to find out, answer afterwards in the journal
-            $x = $g.Value
-            Write-Host ""
-            Write-BibleStyled ($layout.Pad + "Read to find out - " + $c.ref) -Color 'Accent'
-            if ($x.big) { Write-BibleStyled ($layout.Pad + "  " + $x.big) -Color 'Muted' }
-            $n = 1
-            foreach ($q in @($x.qs)) {
-                Write-BibleStyled ($layout.Pad + "  $n. " + $q) -Color 'Body'
-                $n++
-            }
-            $tips = @()
-            if ($x.key)  { $tips += "Key: " + $x.key }
-            if ($x.note) { $tips += "Footnote: " + $x.note }
-            if ($tips.Count) { Write-BibleStyled ($layout.Pad + "  " + ($tips -join "   ")) -Color 'Muted' }
-        }
-        Write-Host ""
-        Write-BibleRule -Layout $layout
-        Write-BibleStatusBar -Layout $layout -Status ("chapter {0} of {1}" -f ($read.Count + 1), $chapters.Count) `
-                             -Hints @(, @("any key", "read $($c.ref)"), @("Q", "stop for today"))
-        Write-Host ""
-        $k = Read-BibleKey
-        if ($k.Code -eq 27 -or "$($k.Char)" -eq 'q' -or "$($k.Char)" -eq 'Q') { break }
-        bible $c.ref
-        $read.Add($c)
-    }
-
-    if ($read.Count -eq 0) { return }
-    $ot = @($read | Where-Object { $_.t -eq 'ot' }).Count
-    $nt = @($read | Where-Object { $_.t -eq 'nt' }).Count
-
-    Clear-Host
-    $layout = Get-BibleLayout
-    Write-BibleHeader -Title "Today's reading" -Note "Personal Learning" -Layout $layout
-    Write-BibleStyled ($layout.Pad + "You read: " + (@($read | ForEach-Object { $_.ref }) -join ", ")) -Color 'Body'
-    Write-Host ""
-    Write-BibleStatusBar -Layout $layout -Status "Log it in Personal Learning?" -Hints @(, @("Y", "yes"), @("N", "no"))
-    Write-Host ""
-    $k = Read-BibleKey
-    if ("$($k.Char)" -eq 'n' -or "$($k.Char)" -eq 'N' -or $k.Code -eq 27) { return }
-    Write-Host ""
-    foreach ($line in @(Invoke-PersonalLearning @("read", "--ot", "$ot", "--nt", "$nt"))) {
-        Write-BibleStyled ($layout.Pad + $line) -Color 'Muted'
-    }
-    Write-Host ""
-    if ($plan.journal -and (Test-Path $plan.journal)) {
-        Write-BibleStatusBar -Layout $layout -Status "Open your reading journal (retell + questions)?" -Hints @(, @("Y", "yes"), @("N", "later"))
-        Write-Host ""
-        $k = Read-BibleKey
-        if ("$($k.Char)" -eq 'y' -or "$($k.Char)" -eq 'Y' -or $k.Code -eq 13) {
-            Start-Process notepad.exe -ArgumentList "`"$($plan.journal)`""
-        }
-    }
-}
-
 function bible {
     param(
         [Parameter(ValueFromRemainingArguments = $true)]
@@ -2284,14 +2154,9 @@ function bible {
     $layout = Get-BibleLayout
 
     $chapterRef = ($Reference -join " ").Trim()
-    if ($chapterRef -eq 'today') {
-        Invoke-BibleToday
-        return
-    }
     if (-not $chapterRef -or $chapterRef -notmatch '\d') {
         Write-BibleHeader -Title "bible" -Note "usage" -Layout $layout
         Write-BibleUsageRow -Layout $layout -Command "bible <book> <chapter>" -Detail "read a chapter   e.g. bible John 3" -Column 26
-        Write-BibleUsageRow -Layout $layout -Command "bible today" -Detail "today's read-through chapters (Personal Learning)" -Column 26
         Write-Host ""
         return
     }

@@ -24,23 +24,9 @@ credentials - and you get the **footnotes and cross-references** too. See
 |---|---|
 | `verse John 3:16` | Prints the verse(s) and **copies the text to your clipboard**. |
 | `bible John 3` | Opens a full-chapter reader, one screen-page at a time, sized to your terminal window. |
-| `bible today` | Opens today's read-through chapters from Personal Learning, then offers to log them. |
 | `verse list` | Browse your saved verses. Press a number to read one - no Enter needed. |
 | `savedverses` | Prints every saved verse in one go (non-interactive). |
 | `Set-BibleEpub <path>` | Read from your Recovery Version EPUB instead of the API (adds footnotes). `Set-BibleEpub ""` switches back. |
-
-### Today's reading (`bible today`)
-
-If you use **Personal Learning** (the self-study school in `Documents\Fake class`
-or `Documents\Personal Learning`), `bible today` asks it for today's
-read-through chapters, such as `Joshua 2-3 + Galatians 1`, and opens each one in
-the reader below. Press any key to start a chapter, read it as usual (footnotes
-with `F`), and press `Q` to move on. When you're done, or if you stop early with
-`Q` on the chapter list, it asks whether to log what you read. If you say yes,
-it logs exactly those chapters, so your Old and New Testament positions stay right.
-
-Nothing is stored by bible-cli. Personal Learning keeps the progress. If
-school.py lives somewhere else, set `$env:PERSONAL_LEARNING` to that folder.
 
 ### The chapter reader (`bible`)
 
