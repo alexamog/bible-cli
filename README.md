@@ -266,23 +266,31 @@ Enter.
 
    The installer adds one line to your PowerShell profile that loads the tool
    automatically in every new window (both Windows PowerShell 5.1 and
-   PowerShell 7). It also creates a blank credentials file for you if one
-   doesn't exist.
-3. Open your **credentials file** - `%USERPROFILE%\.lsm-verse.json` (i.e.
-   `C:\Users\<you>\.lsm-verse.json`) - and replace the placeholders with your
-   real credentials from api.lsm.org:
-   ```json
-   {
-     "appid": "YOUR_APPID",
-     "token": "YOUR_TOKEN"
-   }
+   PowerShell 7).
+3. It then asks **where the Bible text should come from**:
+   - **1 - Recovery Version EPUB** (offline, with footnotes, no account).
+     Drag your `HolyBible.epub` - or the folder it's in - into the PowerShell
+     window and press Enter (typing or pasting the path works too). In a folder
+     with several EPUBs it picks out the Bible and skips hymnals, ministry books
+     and Life-Studies. The file is checked before it's saved.
+   - **2 - LSM API** (api.lsm.org). Type your appid, then your token (hidden as
+     you type). Press Enter on either to fill it in later.
+
+   Your choice is saved in `%USERPROFILE%\.lsm-verse.json`. Re-run
+   `.\Install.ps1` any time to switch - press Enter to keep the current one.
+   ⚠️ Credentials belong in `.lsm-verse.json`, **never** in
+   `.lsm-verse.example.json`: the example file is tracked by git, and anything
+   pasted there can get pushed and made public.
+
+   No prompts (for scripts):
+   ```powershell
+   .\Install.ps1 -EpubPath "$HOME\Downloads\HolyBible.epub"
+   .\Install.ps1 -Source Api -AppId <appid> -Token <token>
    ```
-   ⚠️ Put them in `.lsm-verse.json`, **not** in `.lsm-verse.example.json`. The
-   example file is tracked by git - real credentials pasted there can get
-   pushed and made public.
 4. Close and reopen PowerShell. Try:
    ```powershell
    verse John 3:16
+   bible John 3
    ```
 
 ### Manual install (if you'd rather not run Install.ps1)
@@ -293,8 +301,9 @@ Enter.
    ```powershell
    . "C:\path\to\BibleVerseTool.ps1"
    ```
-3. Create `%USERPROFILE%\.lsm-verse.json` with your `appid` and `token` (copy
-   `.lsm-verse.example.json` and fill it in).
+3. Create `%USERPROFILE%\.lsm-verse.json` (copy `.lsm-verse.example.json`), then
+   either fill in your `appid` and `token`, or set `"epub"` to the full path of
+   your `HolyBible.epub` (or run `Set-BibleEpub "<path>"` once the tool is loaded).
 
 ## Files this tool uses
 
