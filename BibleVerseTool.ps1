@@ -49,6 +49,9 @@ $script:BiblePalette = @{
     'Rule'      = @{ Ansi = '38;2;79;80;102';   Console = 'DarkGray' }
     'Warn'      = @{ Ansi = '38;2;231;178;101'; Console = 'Yellow' }
     'Danger'    = @{ Ansi = '38;2;232;138;138'; Console = 'Red' }
+    # Background band behind the verse you're reading (V in the reader) - a
+    # deep periwinkle, dark enough that body text stays crisp on top of it.
+    'Highlight' = @{ Ansi = '48;2;55;52;92';    Console = 'DarkBlue' }
 }
 
 function Test-BibleAnsi {
@@ -404,6 +407,38 @@ function Get-BibleBookMap {
     return $map
 }
 
+# Chapters per book, in canonical order (Genesis = 50 ... Revelation = 22).
+$script:BibleChapterCounts = @(
+    50, 40, 27, 36, 34, 24, 21, 4, 31, 24, 22, 25, 29, 36, 10, 13, 10, 42, 150, 31,
+    12, 8, 66, 52, 5, 48, 12, 14, 3, 9, 1, 4, 7, 3, 3, 3, 2, 14, 4,
+    28, 16, 24, 21, 28, 16, 16, 13, 6, 6, 4, 4, 5, 3, 6, 4, 3, 1, 13, 5, 5, 3, 5, 1, 1, 1, 22
+)
+
+function Get-BibleAdjacentChapter {
+    # "John 3" +1 -> "John 4"; "John 21" +1 -> "Acts 1"; "Acts 1" -1 ->
+    # "John 21". $null past either end of the Bible or for a reference it
+    # can't read.
+    param([string]$Reference, [int]$Step)
+
+    $ref = Expand-BibleReference $Reference
+    if ($ref -notmatch '^(.+?)\s+(\d+)') { return $null }
+    $book = Get-BibleBookNumber -Name $matches[1].Trim()
+    $ch   = [int]$matches[2]
+    if (-not $book) { return $null }
+
+    $ch += $Step
+    if ($ch -lt 1) {
+        $book--
+        if ($book -lt 1) { return $null }
+        $ch = $script:BibleChapterCounts[$book - 1]
+    } elseif ($ch -gt $script:BibleChapterCounts[$book - 1]) {
+        $book++
+        if ($book -gt 66) { return $null }
+        $ch = 1
+    }
+    return "$($script:BibleBookNames[$book - 1]) $ch"
+}
+
 function Get-BibleBookNumber {
     # "John" -> 43. Full names only - run Expand-BibleReference first.
     param([string]$Name)
@@ -637,6 +672,35 @@ function ConvertFrom-BibleEpubHtml {
     return $t
 }
 
+function ConvertFrom-BibleOutline {
+    # One <p class="text-outline"> -> heading rows { Title; Range }.
+    # The EPUB puts each piece on its own <br/> line: a title, then the verses
+    # it covers ("2:1-24", "v. 1a", "vv. 1b-22", "1:6 - 4:31"). A long title
+    # can carry on onto the next line ("I. Introduction -" / "The Will...").
+    param([string]$Html)
+
+    $dash  = [string][char]0x2014
+    $endash = [string][char]0x2013
+    $rows  = New-Object System.Collections.Generic.List[object]
+    foreach ($piece in ($Html -split '<br\s*/?>')) {
+        $t = ConvertFrom-BibleEpubHtml -Html $piece
+        if (-not $t) { continue }
+        $isRange = $t -match "^(vv?\.\s*)?\d+[a-z]?(:\d+[a-z]?)?(\s*[-$endash$dash]\s*\d+(:\d+)?[a-z]?)?$"
+        $last = if ($rows.Count -gt 0) { $rows[$rows.Count - 1] } else { $null }
+        if ($isRange -and $last -and -not $last.Range) {
+            $last.Range = $t
+        } elseif (-not $isRange -and $last -and $last.Title -and -not $last.Range -and
+                  $t -notmatch '^(\(?[IVXLC]+\.|\(?[A-Za-z]\.|\(?\d+\.|\(\d+\)|\([a-z]\))\s') {
+            # No outline marker of its own ("B.", "1.", "(a)"), so it is the
+            # rest of a long title the EPUB wrapped onto another line.
+            $last.Title = ($last.Title.TrimEnd() + " " + $t)
+        } else {
+            $rows.Add([PSCustomObject]@{ Title = $(if ($isRange) { "" } else { $t }); Range = $(if ($isRange) { $t } else { "" }) })
+        }
+    }
+    return $rows.ToArray()
+}
+
 function Get-BibleNoteKey {
     # Normalised form for matching a note's word against verse text.
     param([string]$Word)
@@ -734,7 +798,14 @@ function Read-BibleEpubChapter {
     $byNum    = @{}
 
     $opts = [Text.RegularExpressions.RegexOptions]::Singleline
-    foreach ($m in [regex]::Matches($html, '<p class="(verse|nnverse)"([^>]*)>(.*?)</p>', $opts)) {
+    # Outline subheadings ("B. Spying Out the Land / 2:1-24") sit just before
+    # the verse they introduce; collect them and hang them on that verse.
+    $pendingHeading = New-Object System.Collections.Generic.List[object]
+    foreach ($m in [regex]::Matches($html, '<p class="(verse|nnverse|text-outline)"([^>]*)>(.*?)</p>', $opts)) {
+        if ($m.Groups[1].Value -eq 'text-outline') {
+            foreach ($row in @(ConvertFrom-BibleOutline -Html $m.Groups[3].Value)) { $pendingHeading.Add($row) }
+            continue
+        }
         # Drop the leading <b>Jn 3:16</b> - the verse number comes from the id.
         $body = $m.Groups[3].Value -replace '^\s*<b>.*?</b>', ''
         $text = ConvertFrom-BibleEpubHtml -Html $body -Supplied
@@ -751,12 +822,14 @@ function Read-BibleEpubChapter {
         if ($m.Groups[2].Value -notmatch 'id="[^"]*-(\d+)"') { continue }
         $num = [int]$matches[1]
         $v = [PSCustomObject]@{
-            ref   = "$bookName ${Chapter}:$num"
-            num   = $num
-            text  = $text
-            notes = $null
-            marks = $null
+            ref     = "$bookName ${Chapter}:$num"
+            num     = $num
+            text    = $text
+            notes   = $null
+            marks   = $null
+            heading = $(if ($pendingHeading.Count -gt 0) { $pendingHeading.ToArray() } else { $null })
         }
+        $pendingHeading.Clear()
         $verses.Add($v)
         $byNum[$num] = $v
     }
@@ -1057,7 +1130,11 @@ function Write-BibleText {
         [string]$Prefix       = "",
         [string]$PrefixColor  = "AccentDim",
         [int]   $Width,
-        [hashtable]$Marks
+        [hashtable]$Marks,
+        # Paint a background band behind the text, starting $HighlightFrom
+        # characters into the prefix (so the left margin stays clear).
+        [switch]$Highlight,
+        [int]   $HighlightFrom = 0
     )
 
     if ($Width -le 0) {
@@ -1068,10 +1145,14 @@ function Write-BibleText {
     $esc       = $script:BibleEsc
     $bodyCode  = Get-BibleAnsiCode 'Body'
     $reset     = Get-BibleReset
-    # Supplied words get italics AND a cooler tint, so they read as an aside
-    # even where the terminal ignores italics.
-    $italicOn  = if ($ansi) { "$esc[3m" + (Get-BibleAnsiCode 'Emph') } else { "" }
+    # Supplied words: italics in the normal white body colour. Purple is
+    # reserved for words that carry a footnote, so the two never look alike.
+    $italicOn  = if ($ansi) { "$esc[22;3m" + $bodyCode } else { "" }
     $italicOff = if ($ansi) { "$esc[23m" + $bodyCode } else { "" }
+    # Words with a footnote or cross-reference: bold periwinkle, matching
+    # their marker.
+    $boldOn    = if ($ansi) { "$esc[1m" + (Get-BibleAnsiCode 'Accent') } else { "" }
+    $boldOff   = if ($ansi) { "$esc[22m" } else { "" }
     # Footnote markers: upright periwinkle, then back to whatever was on.
     $markOn    = if ($ansi) { "$esc[23m" + (Get-BibleAnsiCode 'Accent') } else { "" }
 
@@ -1083,11 +1164,16 @@ function Write-BibleText {
     $len    = 0
     $first  = $true
 
+    $hlCode = Get-BibleAnsiCode 'Highlight'
+
     $flush = {
-        if ($first) {
-            if ($Prefix) { Write-BibleStyled $Prefix -Color $PrefixColor -NoNewline }
-        } else {
-            Write-Host $indent -NoNewline
+        $lead = if ($first) { $Prefix } else { $indent }
+        if (-not $Highlight -or -not $ansi) {
+            if ($first) {
+                if ($Prefix) { Write-BibleStyled $Prefix -Color $PrefixColor -NoNewline }
+            } else {
+                Write-Host $indent -NoNewline
+            }
         }
         # Build the line as one string, opening/closing italics only when the
         # emphasis actually changes, so "[a period of]" is a single run.
@@ -1105,7 +1191,7 @@ function Write-BibleText {
                 $word = $line[$j].Text
                 $tail = ""
                 if ($word -match '^(.*?[\p{L}\p{N}])([^\p{L}\p{N}]+)$') { $word = $matches[1]; $tail = $matches[2] }
-                $sb += $word + $markOn + $line[$j].Mark
+                $sb += $boldOn + $word + $boldOff + $markOn + $line[$j].Mark
                 if ($ansi) { $sb += $(if ($open) { $italicOn } else { $bodyCode }) }
                 $sb += $tail
             } else {
@@ -1113,7 +1199,20 @@ function Write-BibleText {
             }
         }
         if ($open) { $sb += $italicOff }   # never leave italics on at line end
-        Write-Host ($bodyCode + $sb + $reset)
+        if ($Highlight -and $ansi) {
+            # One even band from the verse number to the right edge: the
+            # margin is printed plain, everything after it on the background,
+            # padded with spaces so every line of the verse is the same width.
+            $cut  = [Math]::Min($HighlightFrom, $lead.Length)
+            $fill = [Math]::Max(0, $Width - 1 - $lead.Length - $len)
+            Write-Host ($lead.Substring(0, $cut) + $hlCode + (Get-BibleAnsiCode $PrefixColor) +
+                        $lead.Substring($cut) + $bodyCode + $sb + (" " * $fill) + $reset)
+        } elseif ($Highlight) {
+            $fill = [Math]::Max(0, $Width - 1 - $lead.Length - $len)
+            Write-Host ($sb + (" " * $fill)) -BackgroundColor $script:BiblePalette['Highlight'].Console
+        } else {
+            Write-Host ($bodyCode + $sb + $reset)
+        }
     }
 
     foreach ($t in $tokens) {
@@ -1136,13 +1235,52 @@ function Write-BibleText {
 function Write-BibleVerseLine {
     # Prints a verse with its number, wrapping long text with a hanging
     # indent so continuation lines line up under the verse text, not the number.
-    param([string]$Number, [string]$Text, $Layout, [hashtable]$Marks)
+    param([string]$Number, [string]$Text, $Layout, [hashtable]$Marks, [switch]$Highlight)
 
     Write-BibleText -Text $Text `
                     -Prefix ($Layout.Pad + ("{0,3}  " -f $Number)) `
-                    -PrefixColor 'AccentDim' `
+                    -PrefixColor $(if ($Highlight) { 'Gold' } else { 'AccentDim' }) `
                     -Width $Layout.Text `
-                    -Marks $Marks
+                    -Marks $Marks `
+                    -Highlight:$Highlight `
+                    -HighlightFrom $Layout.Pad.Length
+}
+
+function Get-BibleHeadingLines {
+    # Screen lines for a verse's outline subheading: the title wrapped in gold,
+    # with its verse range in muted text on the last line (or its own line when
+    # it doesn't fit). Each line is { Text; Range }. Empty when there is none.
+    param($Verse, $Layout)
+
+    if (-not $Verse.heading) { return @() }
+    $prefixLen = $Layout.Margin + 5
+    $max   = [Math]::Max(10, $Layout.Text - $prefixLen - 1)
+    $lines = New-Object System.Collections.Generic.List[object]
+    foreach ($row in @($Verse.heading)) {
+        $wrapped = if ($row.Title) { @(Get-BibleWrappedLines -Text $row.Title -PrefixLength $prefixLen -Width $Layout.Text) } else { @() }
+        foreach ($w in $wrapped) { $lines.Add([PSCustomObject]@{ Text = $w; Range = "" }) }
+        if ($row.Range) {
+            $last = if ($lines.Count -gt 0 -and $wrapped.Count -gt 0) { $lines[$lines.Count - 1] } else { $null }
+            if ($last -and ($last.Text.Length + 2 + $row.Range.Length) -le $max) { $last.Range = $row.Range }
+            else { $lines.Add([PSCustomObject]@{ Text = ""; Range = $row.Range }) }
+        }
+    }
+    return $lines.ToArray()
+}
+
+function Write-BibleHeading {
+    param($Lines, $Layout)
+
+    $pad = $Layout.Pad + "     "
+    foreach ($l in @($Lines)) {
+        if ($l.Text) {
+            Write-BibleStyled ($pad + $l.Text) -Color 'Gold' -NoNewline
+            if ($l.Range) { Write-BibleStyled ("  " + $l.Range) -Color 'Muted' -NoNewline }
+        } else {
+            Write-BibleStyled ($pad + $l.Range) -Color 'Muted' -NoNewline
+        }
+        Write-Host ""
+    }
 }
 
 function Get-BibleVerseNumber {
@@ -1306,6 +1444,17 @@ function Read-BibleInput {
                         if ("$ch" -eq "?") {
                             return @{ Action = "Define" }
                         }
+                        # V (highlight) is safe too - no book starts with V.
+                        # It returns without a newline: the reader repaints
+                        # the highlight in place, so the cursor must not move.
+                        # ] and [ step to the next / previous chapter.
+                        if ("$ch" -eq "]" -or "$ch" -eq "[") {
+                            Write-Host ""
+                            return @{ Action = "Submit"; Text = "$ch" }
+                        }
+                        if ("$ch" -match '^[Vv]$') {
+                            return @{ Action = "Submit"; Text = "$ch" }
+                        }
                         if ("$ch" -match '^[NnPpSsFfQq]$') {
                             Write-Host ""
                             return @{ Action = "Submit"; Text = "$ch" }
@@ -1352,55 +1501,70 @@ function verse {
     $result = Get-BiblePassage -Reference $rawRef
     if (-not $result) { return }
 
-    Write-BibleHeader -Title (Expand-BibleReference $rawRef) -Note "Recovery Version" -Layout $layout
+    $verses = @($result.verses)
 
-    if ($result.message) {
-        Write-BibleNote -Layout $layout -Text $result.message -Color 'Warn'
-        Write-Host ""
-    } elseif (-not $result.verses -or @($result.verses).Count -eq 0) {
-        Write-BibleNote -Layout $layout -Text "Nothing came back for '$rawRef' - try a format like 'John 3:16'." -Color 'Warn'
-        Write-Host ""
-    }
-
-    $clipLines = @()
-    $i = 1
-    foreach ($v in $result.verses) {
-        Write-BibleVerseLine -Number (Get-BibleVerseNumber -Verse $v -Fallback $i) -Text $v.text -Layout $layout -Marks $v.marks
-        Write-Host ""
-        # Clipboard keeps the original brackets - plain text, no escape codes.
-        $clipLines += "$(Expand-BibleReference $v.ref) - $($v.text)"
-        $i++
-    }
-
+    # Clipboard keeps the original brackets - plain text, no escape codes.
+    $clipLines = @($verses | ForEach-Object { "$(Expand-BibleReference $_.ref) - $($_.text)" })
     if ($clipLines.Count -gt 0) {
         $clipLines -join "`r`n`r`n" | Set-Clipboard
     }
 
-    # Superscripts with nowhere to read them would be a tease - point at the
-    # reader, which has the notes view.
-    $annotated = @(@($result.verses) | Where-Object { $_.notes })
-    if ($annotated.Count -gt 0 -and $annotated[0].ref -match '^(.+?):\d+$') {
-        Write-BibleNote -Layout $layout -Text ("footnotes: bible {0}, then press F" -f $matches[1])
-        Write-Host ""
-    }
+    # Verses with footnotes or cross-references (EPUB only). When there are
+    # any, the lookup waits for one key: F opens the notes right here, and
+    # coming back from them redraws the verse; any other key finishes.
+    $annotated = @(for ($i = 0; $i -lt $verses.Count; $i++) { if ($verses[$i].notes) { $i } })
+    $redraw = $false
 
-    Write-BibleRule -Layout $layout
-    $status = if ($clipLines.Count -gt 0) { "copied to clipboard" } else { "" }
-    if ($result.copyright) {
-        $gap = $layout.Content - $result.copyright.Length - $status.Length
-        if ($status -and $gap -ge 3) {
-            Write-Host ($layout.Pad +
-                        (Get-BibleStyled -Text $result.copyright -Color 'Muted') +
-                        (" " * $gap) +
-                        (Get-BibleStyled -Text $status -Color 'AccentDim'))
-        } else {
-            Write-BibleNote -Layout $layout -Text $result.copyright
-            if ($status) { Write-BibleStyled ($layout.Pad + $status) -Color 'AccentDim' }
+    while ($true) {
+        if ($redraw) { Clear-Host; $layout = Get-BibleLayout }
+        Write-BibleHeader -Title (Expand-BibleReference $rawRef) -Note "Recovery Version" -Layout $layout
+
+        if ($result.message) {
+            Write-BibleNote -Layout $layout -Text $result.message -Color 'Warn'
+            Write-Host ""
+        } elseif ($verses.Count -eq 0) {
+            Write-BibleNote -Layout $layout -Text "Nothing came back for '$rawRef' - try a format like 'John 3:16'." -Color 'Warn'
+            Write-Host ""
         }
-    } elseif ($status) {
-        Write-BibleStyled ($layout.Pad + $status) -Color 'AccentDim'
+
+        for ($i = 0; $i -lt $verses.Count; $i++) {
+            Write-BibleVerseLine -Number (Get-BibleVerseNumber -Verse $verses[$i] -Fallback ($i + 1)) `
+                                 -Text $verses[$i].text -Layout $layout -Marks $verses[$i].marks
+            Write-Host ""
+        }
+
+        Write-BibleRule -Layout $layout
+        $status = if ($clipLines.Count -gt 0) { "copied to clipboard" } else { "" }
+        if ($result.copyright) {
+            $gap = $layout.Content - $result.copyright.Length - $status.Length
+            if ($status -and $gap -ge 3) {
+                Write-Host ($layout.Pad +
+                            (Get-BibleStyled -Text $result.copyright -Color 'Muted') +
+                            (" " * $gap) +
+                            (Get-BibleStyled -Text $status -Color 'AccentDim'))
+            } else {
+                Write-BibleNote -Layout $layout -Text $result.copyright
+                if ($status) { Write-BibleStyled ($layout.Pad + $status) -Color 'AccentDim' }
+            }
+        } elseif ($status) {
+            Write-BibleStyled ($layout.Pad + $status) -Color 'AccentDim'
+        }
+
+        if ($annotated.Count -eq 0) { Write-Host ""; return }
+
+        Write-BibleStatusBar -Layout $layout -Status "" -Hints @(, @("F", "notes"), @("any key", "done"))
+        Write-BiblePrompt -Layout $layout
+        $k = Read-BibleKey
+        Write-Host ""
+        if ("$($k.Char)".ToUpper() -ne 'F') { return }
+
+        # One annotated verse opens straight away; several get the a/b/c picker.
+        $pick = if ($annotated.Count -eq 1) { $annotated[0] } else {
+            Select-BiblePageVerse -Verses $verses -Indices $annotated -Layout $layout -Action "read its notes"
+        }
+        if ($pick -ge 0) { Show-BibleVerseNotes -Verse $verses[$pick] -Copyright $result.copyright }
+        $redraw = $true
     }
-    Write-Host ""
 }
 
 
@@ -1669,7 +1833,9 @@ function Show-BiblePagedLines {
     # layout on every draw and returns the lines, so a resize re-wraps them.
     # N / Space / PgDn / Right page forward and P / PgUp / Left page back;
     # Down / Up scroll a line. Anything else returns.
-    param([string]$Title, [string]$Note, [scriptblock]$Build, [string]$Copyright)
+    # $Actions maps an upper-case key to @{ Hint = "label"; Run = {...} }:
+    # the key runs the scriptblock and the pager redraws where it was.
+    param([string]$Title, [string]$Note, [scriptblock]$Build, [string]$Copyright, [hashtable]$Actions = @{})
 
     $top = 0
     while ($true) {
@@ -1683,7 +1849,9 @@ function Show-BiblePagedLines {
         # Same chrome budget as the chapter reader: 4 lines of header, then
         # rule + status + copyright + blank + prompt.
         $probeStatus = "lines {0}{1}{0} of {0}" -f $lines.Count, (Get-BibleGlyph 'Dash')
-        $probeHints  = @(, @("N", "next"), @("P", "prev"), @("Q", "back"))
+        $probeHints  = @(, @("N", "next"), @("P", "prev"))
+        foreach ($k in $Actions.Keys) { $probeHints += , @($k, $Actions[$k].Hint) }
+        $probeHints += , @("Q", "back")
         $chrome = 7 + @(Get-BibleStatusLines -Layout $layout -Status $probeStatus -Hints $probeHints).Count
         if ($Copyright) {
             $chrome += @(Get-BibleWrappedLines -Text $Copyright -PrefixLength $layout.Margin -Width $layout.Text).Count
@@ -1702,6 +1870,7 @@ function Show-BiblePagedLines {
         $hints = @()
         if ($hasNext) { $hints += , @("N", "next") }
         if ($hasPrev) { $hints += , @("P", "prev") }
+        foreach ($k in $Actions.Keys) { $hints += , @($k, $Actions[$k].Hint) }
         $hints += , @("Q", "back")
         $status = ""
         if ($hasNext -or $hasPrev) {
@@ -1714,6 +1883,10 @@ function Show-BiblePagedLines {
 
         $key = Read-BibleKey
         $ch  = "$($key.Char)".ToUpper()
+        if ($ch -and $Actions.ContainsKey($ch)) {
+            & $Actions[$ch].Run
+            continue
+        }
         # Everything fits on one screen: any key at all goes back.
         if (-not $hasNext -and -not $hasPrev) { return }
         if ($ch -eq 'N' -or $key.Code -eq 32 -or $key.Code -eq 34 -or $key.Code -eq 39) {
@@ -1791,23 +1964,316 @@ function Get-BibleVerseNoteLines {
     return $out.ToArray()
 }
 
+function ConvertFrom-BibleXref {
+    # A cross-reference as the EPUB writes it -> the passages it points at,
+    # each one something Get-BiblePassage understands:
+    #   "John 12:32, 34; 8:28"   -> John 12:32, John 12:34, John 8:28
+    #   "cf. John 1:1-2"         -> John 1:1-2
+    #   "Gen. 1:6, 9; Psa. 33:6" -> Genesis 1:6, Genesis 1:9, Psalms 33:6
+    # A book or chapter carries on until the next one is named; "ver. 5" /
+    # "vv. 5-6" mean the verse's own chapter. Anything unreadable is skipped.
+    param([string]$Xref, [string]$Book, [int]$Chapter)
+
+    $dash = "[-$([char]0x2013)$([char]0x2014)]"
+    $out  = New-Object System.Collections.Generic.List[string]
+    $curBook = $Book
+    $curCh   = $Chapter
+
+    foreach ($seg in ($Xref -split ';')) {
+        $s = ($seg.Trim() -replace '^(cf\.|see|and|also)\s+', '').Trim()
+        if (-not $s) { continue }
+        $named = $false
+        if ($s -match '^(vv?|ver)\.\s*(.*)$') {
+            $s = $matches[2]; $curBook = $Book; $curCh = $Chapter
+        } elseif ($s -match '^(?<book>(?:[1-3]\s*)?[A-Za-z][A-Za-z\.\s]*?)\s*(?<rest>\d.*)$') {
+            $full = Expand-BibleReference "$($matches['book']) 1"
+            $name = $full -replace '\s+1$', ''
+            if (-not (Get-BibleBookNumber -Name $name)) { continue }   # not a book we know
+            $curBook = $name; $s = $matches['rest']; $named = $true
+        }
+
+        $first = $true
+        foreach ($item in ($s -split ',')) {
+            $it = $item.Trim()
+            if ($it -match "^(\d+):(\d+)[a-z]?(?:\s*$dash\s*(?:\d+:)?(\d+))?") {
+                # "12:32", "10:6-7", "1:6 - 4:31" (only the start chapter's run)
+                $curCh = [int]$matches[1]
+                $r = "${curBook} ${curCh}:$($matches[2])"
+                if ($matches[3] -and [int]$matches[3] -gt [int]$matches[2]) { $r += "-$($matches[3])" }
+                $out.Add($r)
+            } elseif ($it -match "^(\d+)[a-z]?(?:\s*$dash\s*(\d+))?") {
+                # Obadiah, Philemon, 2 John, 3 John and Jude have one chapter
+                # and are cited by verse alone: "Jude 15, 18".
+                if ($named -and $first -and (Get-BibleBookNumber -Name $curBook) -in 31, 57, 63, 64, 65) {
+                    $curCh = 1
+                    $first = $false
+                }
+                if ($named -and $first) {
+                    # "Psa. 23" - a whole chapter (or a verse of a one-chapter book).
+                    $curCh = [int]$matches[1]
+                    $out.Add("${curBook} $curCh")
+                } elseif ($curBook -and $curCh) {
+                    $r = "${curBook} ${curCh}:$($matches[1])"
+                    if ($matches[2] -and [int]$matches[2] -gt [int]$matches[1]) { $r += "-$($matches[2])" }
+                    $out.Add($r)
+                }
+            }
+            $first = $false
+        }
+    }
+    return @($out | Select-Object -Unique)
+}
+
+function Show-BibleCrossReference {
+    # Reads the verses one cross-reference points at, one block per passage:
+    # the reference in gold, then its verses with a hanging indent.
+    param($Verse, $Note, [string]$Copyright)
+
+    $book = ""; $ch = 0
+    if ($Verse.ref -match '^(.+?)\s+(\d+):\d+$') { $book = $matches[1]; $ch = [int]$matches[2] }
+    $refs = @(ConvertFrom-BibleXref -Xref $Note.Xref -Book $book -Chapter $ch)
+
+    $layout = Get-BibleLayout
+    Clear-Host
+    Write-BibleHeader -Title "cross-references" -Note "loading" -Layout $layout
+
+    # Fetch once up front - the pager re-runs $build on every draw.
+    $passages = @(foreach ($r in $refs) {
+        $p = Get-BiblePassage -Reference $r
+        [PSCustomObject]@{ Ref = $r; Verses = @(if ($p) { $p.verses }); Message = $(if ($p) { $p.message }) }
+        if ($p -and $p.copyright -and -not $Copyright) { $Copyright = $p.copyright }
+    })
+
+    $xrefPassages = $passages
+    $xrefNote     = $Note
+    $build = {
+        param($Layout)
+        $out = New-Object System.Collections.Generic.List[string]
+        $word = if ($xrefNote.Word) { $xrefNote.Word } else { "" }
+        $out.Add($Layout.Pad + (Get-BibleStyled -Text $word -Color 'Accent' -Bold) +
+                 $(if ($word) { "  " } else { "" }) + (Get-BibleStyled -Text $xrefNote.Xref -Color 'Muted'))
+        $out.Add("")
+        if ($xrefPassages.Count -eq 0) {
+            $out.Add($Layout.Pad + (Get-BibleStyled -Text "Couldn't read these references." -Color 'Warn'))
+        }
+        foreach ($p in $xrefPassages) {
+            $out.Add($Layout.Pad + (Get-BibleStyled -Text (Expand-BibleReference $p.Ref) -Color 'Gold' -Bold))
+            if ($p.Verses.Count -eq 0) {
+                $msg = if ($p.Message) { $p.Message } else { "Not found." }
+                $out.Add($Layout.Pad + "     " + (Get-BibleStyled -Text $msg -Color 'Muted'))
+            }
+            foreach ($v in $p.Verses) {
+                $prefix = $Layout.Pad + ("{0,3}  " -f (Get-BibleVerseNumber -Verse $v -Fallback 0))
+                $indent = " " * $prefix.Length
+                $plain  = (@(Split-BibleEmphasis -Text $v.text) | ForEach-Object { $_.Text }) -join " "
+                $firstLine = $true
+                foreach ($l in @(Get-BibleWrappedLines -Text $plain -PrefixLength $prefix.Length -Width $Layout.Text)) {
+                    $lead = if ($firstLine) { Get-BibleStyled -Text $prefix -Color 'AccentDim' } else { $indent }
+                    $out.Add($lead + (Get-BibleStyled -Text $l -Color 'Body'))
+                    $firstLine = $false
+                }
+            }
+            $out.Add("")
+        }
+        while ($out.Count -gt 0 -and $out[$out.Count - 1] -eq "") { $out.RemoveAt($out.Count - 1) }
+        $out.ToArray()
+    }
+    Show-BiblePagedLines -Title "cross-references" -Note (Expand-BibleReference $Verse.ref) -Copyright $Copyright -Build $build
+}
+
+function Select-BibleXref {
+    # Lists a verse's cross-references by the letter its superscript shows
+    # (the "a" in "1a") and returns the one picked, or $null.
+    param($Xrefs, $Layout)
+
+    $byLetter = [ordered]@{}
+    $n = 0
+    foreach ($x in $Xrefs) {
+        $l = ($x.Label -replace '[\d\*]', '').ToLower()
+        # Fall back to a, b, c... if a label is missing or repeats.
+        if (-not $l -or $l.Length -ne 1 -or $byLetter.Contains($l)) { $l = "$([char](97 + $n))" }
+        $byLetter[$l] = $x
+        $n++
+    }
+
+    Write-Host ""
+    foreach ($l in $byLetter.Keys) {
+        $x = $byLetter[$l]
+        $word = if ($x.Word) { $x.Word + "  " } else { "" }
+        Write-Host ($Layout.Pad + (Get-BibleStyled -Text ("{0}  " -f $l) -Color 'Accent' -Bold) +
+                    (Get-BibleStyled -Text $word -Color 'Accent') + (Get-BibleStyled -Text $x.Xref -Color 'Muted'))
+    }
+    Write-Host ""
+    Write-BibleStyled ($Layout.Pad + "press a letter to read it, any other key cancels") -Color 'Muted'
+    Write-BiblePrompt -Layout $Layout
+    $pk = "$((Read-BibleKey).Char)".ToLower()
+    Write-Host ""
+    if ($pk -and $byLetter.Contains($pk)) { return $byLetter[$pk] }
+    return $null
+}
+
 function Show-BibleVerseNotes {
     param($Verse, [string]$Copyright)
 
     # The pager calls $build from inside itself, where $notesVerse is still
     # in scope (PowerShell scoping is dynamic).
     $notesVerse = $Verse
+    $notesCopyright = $Copyright
     $build = {
         param($Layout)
         Get-BibleVerseNoteLines -Verse $notesVerse -Layout $Layout
     }
-    Show-BiblePagedLines -Title (Expand-BibleReference $Verse.ref) -Note "notes" -Copyright $Copyright -Build $build
+
+    # X reads a cross-reference's verses - straight away when there's only one.
+    $actions = @{}
+    $xrefs = @(@($Verse.notes) | Where-Object { $_.Xref })
+    if ($xrefs.Count -gt 0) {
+        $notesXrefs = $xrefs
+        $actions['X'] = @{
+            Hint = "read cross-refs"
+            Run  = {
+                $pick = if ($notesXrefs.Count -eq 1) { $notesXrefs[0] } else { Select-BibleXref -Xrefs $notesXrefs -Layout (Get-BibleLayout) }
+                if ($pick) { Show-BibleCrossReference -Verse $notesVerse -Note $pick -Copyright $notesCopyright }
+            }
+        }
+    }
+    Show-BiblePagedLines -Title (Expand-BibleReference $Verse.ref) -Note "notes" -Copyright $Copyright -Build $build -Actions $actions
 }
 
 
 # ------------------------------------------------------------
 # bible - the chapter reader
 # ------------------------------------------------------------
+
+# ------------------------------------------------------------
+# Personal Learning integration (`bible today`)
+#
+# Personal Learning (school.py) keeps the daily read-through plan: where you
+# are in the Old and New Testament and how many chapters a day. `bible today`
+# asks it for today's chapters, opens each one in the reader below, and when
+# you're done offers to log exactly the chapters you read. Nothing is stored
+# here; school.py owns the progress. Point $env:PERSONAL_LEARNING at the
+# folder holding school.py if it isn't in Documents\Personal Learning or
+# Documents\Fake class.
+# ------------------------------------------------------------
+
+function Get-PersonalLearningPath {
+    $candidates = @($env:PERSONAL_LEARNING,
+                    (Join-Path $HOME "Documents\Personal Learning"),
+                    (Join-Path $HOME "Documents\Fake class")) | Where-Object { $_ }
+    foreach ($c in $candidates) {
+        if (Test-Path (Join-Path $c "school.py")) { return $c }
+    }
+    return $null
+}
+
+function Invoke-PersonalLearning {
+    param([string[]]$Arguments)
+    $school = Get-PersonalLearningPath
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $school -or -not $py) { return $null }
+    $old = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        & $py.Source (Join-Path $school "school.py") @Arguments
+    } finally {
+        [Console]::OutputEncoding = $old
+    }
+}
+
+function Invoke-BibleToday {
+    $layout = Get-BibleLayout
+    if (-not (Get-PersonalLearningPath)) {
+        Write-Host ""
+        Write-BibleNote -Layout $layout -Color 'Warn' -Text ("Personal Learning wasn't found. Set `$env:PERSONAL_LEARNING " +
+                                                            "to the folder that contains school.py.")
+        Write-Host ""
+        return
+    }
+
+    $raw = (Invoke-PersonalLearning @("read", "--plan")) -join ""
+    try   { $plan = $raw | ConvertFrom-Json }
+    catch { $plan = $null }
+    if (-not $plan) {
+        Write-Host ""
+        Write-BibleNote -Layout $layout -Color 'Warn' -Text "Couldn't read today's plan from Personal Learning."
+        Write-Host ""
+        return
+    }
+
+    $chapters = @($plan.chapters)
+    if ($chapters.Count -eq 0) {
+        Write-Host ""
+        Write-BibleNote -Layout $layout -Text "Nothing left in your read-through - you've finished the whole Bible."
+        Write-Host ""
+        return
+    }
+
+    $read = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $chapters) {
+        Clear-Host
+        $layout = Get-BibleLayout
+        Write-BibleHeader -Title "Today's reading" -Note $plan.label -Layout $layout
+        foreach ($x in $chapters) {
+            $mark = if ($read.Contains($x)) { "done " } elseif ($x -eq $c) { "next " } else { "     " }
+            $color = if ($read.Contains($x)) { 'Muted' } elseif ($x -eq $c) { 'Accent' } else { 'Body' }
+            Write-BibleStyled ($layout.Pad + $mark + $x.ref) -Color $color
+        }
+        $g = if ($plan.guide) { $plan.guide.PSObject.Properties[$c.ref] } else { $null }
+        if ($g) {
+            # Personal Learning comprehension guide: read to find out, answer afterwards in the journal
+            $x = $g.Value
+            Write-Host ""
+            Write-BibleStyled ($layout.Pad + "Read to find out - " + $c.ref) -Color 'Accent'
+            if ($x.big) { Write-BibleStyled ($layout.Pad + "  " + $x.big) -Color 'Muted' }
+            $n = 1
+            foreach ($q in @($x.qs)) {
+                Write-BibleStyled ($layout.Pad + "  $n. " + $q) -Color 'Body'
+                $n++
+            }
+            $tips = @()
+            if ($x.key)  { $tips += "Key: " + $x.key }
+            if ($x.note) { $tips += "Footnote: " + $x.note }
+            if ($tips.Count) { Write-BibleStyled ($layout.Pad + "  " + ($tips -join "   ")) -Color 'Muted' }
+        }
+        Write-Host ""
+        Write-BibleRule -Layout $layout
+        Write-BibleStatusBar -Layout $layout -Status ("chapter {0} of {1}" -f ($read.Count + 1), $chapters.Count) `
+                             -Hints @(, @("any key", "read $($c.ref)"), @("Q", "stop for today"))
+        Write-Host ""
+        $k = Read-BibleKey
+        if ($k.Code -eq 27 -or "$($k.Char)" -eq 'q' -or "$($k.Char)" -eq 'Q') { break }
+        bible $c.ref
+        $read.Add($c)
+    }
+
+    if ($read.Count -eq 0) { return }
+    $ot = @($read | Where-Object { $_.t -eq 'ot' }).Count
+    $nt = @($read | Where-Object { $_.t -eq 'nt' }).Count
+
+    Clear-Host
+    $layout = Get-BibleLayout
+    Write-BibleHeader -Title "Today's reading" -Note "Personal Learning" -Layout $layout
+    Write-BibleStyled ($layout.Pad + "You read: " + (@($read | ForEach-Object { $_.ref }) -join ", ")) -Color 'Body'
+    Write-Host ""
+    Write-BibleStatusBar -Layout $layout -Status "Log it in Personal Learning?" -Hints @(, @("Y", "yes"), @("N", "no"))
+    Write-Host ""
+    $k = Read-BibleKey
+    if ("$($k.Char)" -eq 'n' -or "$($k.Char)" -eq 'N' -or $k.Code -eq 27) { return }
+    Write-Host ""
+    foreach ($line in @(Invoke-PersonalLearning @("read", "--ot", "$ot", "--nt", "$nt"))) {
+        Write-BibleStyled ($layout.Pad + $line) -Color 'Muted'
+    }
+    Write-Host ""
+    if ($plan.journal -and (Test-Path $plan.journal)) {
+        Write-BibleStatusBar -Layout $layout -Status "Open your reading journal (retell + questions)?" -Hints @(, @("Y", "yes"), @("N", "later"))
+        Write-Host ""
+        $k = Read-BibleKey
+        if ("$($k.Char)" -eq 'y' -or "$($k.Char)" -eq 'Y' -or $k.Code -eq 13) {
+            Start-Process notepad.exe -ArgumentList "`"$($plan.journal)`""
+        }
+    }
+}
 
 function bible {
     param(
@@ -1818,9 +2284,14 @@ function bible {
     $layout = Get-BibleLayout
 
     $chapterRef = ($Reference -join " ").Trim()
+    if ($chapterRef -eq 'today') {
+        Invoke-BibleToday
+        return
+    }
     if (-not $chapterRef -or $chapterRef -notmatch '\d') {
         Write-BibleHeader -Title "bible" -Note "usage" -Layout $layout
         Write-BibleUsageRow -Layout $layout -Command "bible <book> <chapter>" -Detail "read a chapter   e.g. bible John 3" -Column 26
+        Write-BibleUsageRow -Layout $layout -Command "bible today" -Detail "today's read-through chapters (Personal Learning)" -Column 26
         Write-Host ""
         return
     }
@@ -1845,6 +2316,28 @@ function bible {
     # the exact chapter AND scroll position - not just the top of it.
     $readingHistory = New-Object System.Collections.Generic.List[object]
 
+    # Reading highlight (V): a band behind one verse that Up/Down move,
+    # turning the page when it runs off either end. $focus is a verse index.
+    $focusOn = $false
+    $focus   = 0
+
+    # Load the chapter before/after this one in place. Dot-sourced (. $step)
+    # so the assignments land in this scope. Returns quietly at either end.
+    $stepChapter = {
+        param([int]$Dir)
+        $target = Get-BibleAdjacentChapter -Reference $chapterRef -Step $Dir
+        if (-not $target) { return }
+        $newResult = Get-BiblePassage -Reference $target
+        if ($newResult -and $newResult.verses -and @($newResult.verses).Count -gt 0) {
+            $result     = $newResult
+            $verses     = @($newResult.verses)
+            $chapterRef = $target
+            $index      = 0
+            $focus      = 0
+            $pageHistory.Clear()
+        }
+    }
+
     while ($true) {
         Clear-Host
         $layout = Get-BibleLayout   # re-read every draw so resizing is honoured
@@ -1858,7 +2351,7 @@ function bible {
         # wraps onto extra lines in a narrow pane - measured with the widest
         # status text and the full hint set so a page can never overflow.
         $probeStatus = "verses {0}{1}{0} of {0}" -f $verses.Count, (Get-BibleGlyph 'Dash')
-        $probeHints  = @(, @("N", "next"), @("P", "prev"), @("S", "save"), @("F", "notes"), @("?", "define"), @("Q", "quit"))
+        $probeHints  = @(, @("N", "next chapter"), @("P", "prev chapter"), @("S", "save"), @("F", "notes"), @("V", "highlight"), @("?", "define"), @("Q", "quit"))
         $chrome = 7 + @(Get-BibleStatusLines -Layout $layout -Status $probeStatus -Hints $probeHints).Count
         if ($result.copyright) {
             $chrome += @(Get-BibleWrappedLines -Text $result.copyright -PrefixLength $layout.Margin -Width $layout.Text).Count
@@ -1870,18 +2363,56 @@ function bible {
         # Figure out how many verses fit, counting wrapped lines + a spacer
         # line per verse, so a page never overflows a small/narrow window.
         $prefixLen = $layout.Margin + 5
-        $pageEnd   = $index
-        $linesUsed = 0
-        for ($i = $index; $i -lt $verses.Count; $i++) {
-            $need = (Get-BibleWrappedLines -Text (Get-BibleVerseDisplayText $verses[$i]) -PrefixLength $prefixLen -Width $layout.Text).Count + 1
-            if (($linesUsed + $need) -gt $availableLines -and $i -gt $index) { break }
-            $linesUsed += $need
-            $pageEnd = $i
+
+        # Highlight moved above this page: step back through the pages read
+        # (same boundaries as P), or scroll to it if there is no history.
+        if ($focusOn) {
+            $focus = [Math]::Max(0, [Math]::Min($focus, $verses.Count - 1))
+            while ($focus -lt $index) {
+                if ($pageHistory.Count -gt 0) {
+                    $index = $pageHistory[$pageHistory.Count - 1]
+                    $pageHistory.RemoveAt($pageHistory.Count - 1)
+                } else {
+                    $index = $focus
+                }
+            }
         }
 
+        do {
+            $pageEnd   = $index
+            $linesUsed = 0
+            for ($i = $index; $i -lt $verses.Count; $i++) {
+                $need = (Get-BibleWrappedLines -Text (Get-BibleVerseDisplayText $verses[$i]) -PrefixLength $prefixLen -Width $layout.Text).Count + 1
+                $need += @(Get-BibleHeadingLines -Verse $verses[$i] -Layout $layout).Count
+                if (($linesUsed + $need) -gt $availableLines -and $i -gt $index) { break }
+                $linesUsed += $need
+                $pageEnd = $i
+            }
+            # Highlight moved past the bottom: turn the page, exactly as N would.
+            $turn = $focusOn -and $focus -gt $pageEnd
+            if ($turn) {
+                $pageHistory.Add($index)
+                $index = $pageEnd + 1
+            }
+        } while ($turn)
+
+        # Remember which screen rows each verse lands on, so moving the
+        # highlight can repaint just those verses instead of the whole page.
+        # Null when the host can't report the cursor - then it redraws.
+        $verseRows = @{}
         for ($i = $index; $i -le $pageEnd; $i++) {
+            $headingLines = @(Get-BibleHeadingLines -Verse $verses[$i] -Layout $layout)
+            if ($headingLines.Count -gt 0) { Write-BibleHeading -Lines $headingLines -Layout $layout }
+            $start = try { $Host.UI.RawUI.CursorPosition.Y } catch { $null }
             Write-BibleVerseLine -Number (Get-BibleVerseNumber -Verse $verses[$i] -Fallback ($i + 1)) `
-                                 -Text $verses[$i].text -Layout $layout -Marks $verses[$i].marks
+                                 -Text $verses[$i].text -Layout $layout -Marks $verses[$i].marks `
+                                 -Highlight:($focusOn -and $i -eq $focus)
+            $end = try { $Host.UI.RawUI.CursorPosition.Y } catch { $null }
+            if ($null -ne $verseRows -and $null -ne $start -and $null -ne $end -and $end -gt $start) {
+                $verseRows[$i] = @{ Start = $start; Count = $end - $start }
+            } else {
+                $verseRows = $null
+            }
             Write-Host ""
         }
 
@@ -1892,11 +2423,19 @@ function bible {
         # Verses on this page that have footnotes or cross-references (EPUB
         # only - the API carries none).
         $withNotes = @(for ($i = $index; $i -le $pageEnd; $i++) { if ($verses[$i].notes) { $i } })
+        # On the last page N carries on into the next chapter; on the first,
+        # P goes back to the previous one. ] and [ do that from any page.
+        $nextChapter = Get-BibleAdjacentChapter -Reference $chapterRef -Step 1
+        $prevChapter = Get-BibleAdjacentChapter -Reference $chapterRef -Step -1
         $hints = @()
-        if ($hasNext) { $hints += , @("N", "next") }
-        if ($hasPrev) { $hints += , @("P", "prev") }
+        if ($hasNext)         { $hints += , @("N", "next") }
+        elseif ($nextChapter) { $hints += , @("N", "next chapter") }
+        if ($hasPrev)         { $hints += , @("P", "prev") }
+        elseif ($prevChapter) { $hints += , @("P", "prev chapter") }
         $hints += , @("S", "save")
         if ($withNotes.Count -gt 0) { $hints += , @("F", "notes") }
+        # Same label on or off, so toggling never has to redraw the status bar.
+        $hints += , @("V", "highlight")
         $hints += , @("?", "define")
         $hints += , @("Q", "quit")
 
@@ -1911,14 +2450,62 @@ function bible {
         Write-Host ""
 
         Write-BiblePrompt -Layout $layout
-        $input = Read-BibleInput
+        $promptPos = try { $Host.UI.RawUI.CursorPosition } catch { $null }
+
+        # Repaint one verse where it already sits on screen: blank its rows
+        # (a highlight band runs to the right edge), then write it again.
+        $paintVerse = {
+            param([int]$At, [bool]$On)
+            $row   = $verseRows[$At]
+            $blank = " " * [Math]::Max(1, $layout.Text - 1)
+            for ($r = 0; $r -lt $row.Count; $r++) {
+                $Host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates 0, ($row.Start + $r)
+                Write-Host ((Get-BibleReset) + $blank) -NoNewline
+            }
+            $Host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates 0, $row.Start
+            Write-BibleVerseLine -Number (Get-BibleVerseNumber -Verse $verses[$At] -Fallback ($At + 1)) `
+                                 -Text $verses[$At].text -Layout $layout -Marks $verses[$At].marks -Highlight:$On
+        }
+
+        # Highlight moves that stay on this page are handled here, in place,
+        # with no Clear-Host. Anything else drops through to the switch below.
+        while ($true) {
+            $input = Read-BibleInput
+            if ($null -eq $verseRows -or $null -eq $promptPos) { break }
+
+            $newOn = $focusOn; $newFocus = $focus
+            if ($input.Action -eq 'ScrollDown' -and $focusOn -and $focus -lt $pageEnd) {
+                $newFocus = $focus + 1
+            } elseif ($input.Action -eq 'ScrollUp' -and $focusOn -and $focus -gt $index) {
+                $newFocus = $focus - 1
+            } elseif ($input.Action -eq 'Submit' -and "$($input.Text)".Trim().ToUpper() -eq 'V') {
+                $newOn = -not $focusOn; $newFocus = $index
+            } else {
+                break
+            }
+
+            try {
+                if ($focusOn) { & $paintVerse $focus $false }
+                if ($newOn)   { & $paintVerse $newFocus $true }
+                $Host.UI.RawUI.CursorPosition = $promptPos
+            } catch {
+                # Couldn't move the cursor after all - fall back to a redraw.
+                $focusOn = $newOn; $focus = $newFocus
+                $input = @{ Action = 'Submit'; Text = '' }
+                break
+            }
+            $focusOn = $newOn; $focus = $newFocus
+        }
 
         switch ($input.Action) {
             "ScrollDown" {
-                if ($index -lt ($verses.Count - 1)) { $index++ }
+                # Highlight past the chapter's last verse rolls into the next.
+                if ($focusOn) { if ($focus -lt ($verses.Count - 1)) { $focus++ } else { . $stepChapter 1 } }
+                elseif ($index -lt ($verses.Count - 1)) { $index++ }
             }
             "ScrollUp" {
-                if ($index -gt 0) { $index-- }
+                if ($focusOn) { if ($focus -gt 0) { $focus-- } }
+                elseif ($index -gt 0) { $index-- }
             }
             "Back" {
                 if ($readingHistory.Count -gt 0) {
@@ -1928,6 +2515,7 @@ function bible {
                     $result     = $prev.Result
                     $verses     = @($prev.Result.verses)
                     $index      = $prev.Index
+                    $focus      = $index
                     $pageHistory.Clear()
                     foreach ($h in @($prev.PageHistory)) { $pageHistory.Add($h) }
                 }
@@ -1949,6 +2537,9 @@ function bible {
                         if ($hasNext) {
                             $pageHistory.Add($index)
                             $index = $pageEnd + 1
+                            $focus = $index
+                        } else {
+                            . $stepChapter 1
                         }
                     }
                     "P" {
@@ -1957,10 +2548,22 @@ function bible {
                             $pageHistory.RemoveAt($pageHistory.Count - 1)
                         } elseif ($hasPrev) {
                             $index = 0
+                        } else {
+                            . $stepChapter -1
                         }
+                        $focus = $index
+                    }
+                    "]" { . $stepChapter 1 }
+                    "[" { . $stepChapter -1 }
+                    "V" {
+                        $focusOn = -not $focusOn
+                        $focus   = $index   # start on the first verse of the page
                     }
                     "S" {
-                        $pick = Select-BiblePageVerse -Verses $verses -Indices @($index..$pageEnd) -Layout $layout -Action "save"
+                        # With a highlight on, save that verse - no picking.
+                        $pick = if ($focusOn) { $focus } else {
+                            Select-BiblePageVerse -Verses $verses -Indices @($index..$pageEnd) -Layout $layout -Action "save"
+                        }
                         if ($pick -ge 0) {
                             Write-Host ""
                             Save-LsmVerse -Reference $verses[$pick].ref -Layout $layout
@@ -1971,7 +2574,9 @@ function bible {
                         # Only the annotated verses get a letter; with just
                         # one on the page there is nothing to choose.
                         $pick = -1
-                        if ($withNotes.Count -eq 1) {
+                        if ($focusOn -and $verses[$focus].notes) {
+                            $pick = $focus   # the highlighted verse, if it has notes
+                        } elseif ($withNotes.Count -eq 1) {
                             $pick = $withNotes[0]
                         } elseif ($withNotes.Count -gt 1) {
                             $pick = Select-BiblePageVerse -Verses $verses -Indices $withNotes -Layout $layout -Action "read its notes"
@@ -2001,6 +2606,7 @@ function bible {
                             $verses     = @($newResult.verses)
                             $chapterRef = $trimmed
                             $index      = 0
+                            $focus      = 0
                             $pageHistory.Clear()
                         } else {
                             Write-Host ""

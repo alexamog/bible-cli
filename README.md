@@ -24,9 +24,23 @@ credentials - and you get the **footnotes and cross-references** too. See
 |---|---|
 | `verse John 3:16` | Prints the verse(s) and **copies the text to your clipboard**. |
 | `bible John 3` | Opens a full-chapter reader, one screen-page at a time, sized to your terminal window. |
+| `bible today` | Opens today's read-through chapters from Personal Learning, then offers to log them. |
 | `verse list` | Browse your saved verses. Press a number to read one - no Enter needed. |
 | `savedverses` | Prints every saved verse in one go (non-interactive). |
 | `Set-BibleEpub <path>` | Read from your Recovery Version EPUB instead of the API (adds footnotes). `Set-BibleEpub ""` switches back. |
+
+### Today's reading (`bible today`)
+
+If you use **Personal Learning** (the self-study school in `Documents\Fake class`
+or `Documents\Personal Learning`), `bible today` asks it for today's
+read-through chapters, such as `Joshua 2-3 + Galatians 1`, and opens each one in
+the reader below. Press any key to start a chapter, read it as usual (footnotes
+with `F`), and press `Q` to move on. When you're done, or if you stop early with
+`Q` on the chapter list, it asks whether to log what you read. If you say yes,
+it logs exactly those chapters, so your Old and New Testament positions stay right.
+
+Nothing is stored by bible-cli. Personal Learning keeps the progress. If
+school.py lives somewhere else, set `$env:PERSONAL_LEARNING` to that folder.
 
 ### The chapter reader (`bible`)
 
@@ -54,12 +68,14 @@ Single keypress, **no Enter needed**:
 
 | Key | Does |
 |---|---|
-| `N`, `Space`, `PgDn` or `Right` arrow | Next page |
-| `P`, `PgUp` or `Left` arrow | Previous page |
+| `N`, `Space`, `PgDn` or `Right` arrow | Next page - on the last page, the next chapter |
+| `P`, `PgUp` or `Left` arrow | Previous page - on the first page, the previous chapter |
+| `]` / `[` | Next / previous chapter from any page (John 21 → Acts 1 crosses books) |
 | `S` or `Tab` | Save a verse - labels the verses `a`, `b`, `c`... press one letter |
 | `F` | Read a verse's footnotes and cross-references (EPUB only) - pick it by letter, as with `S` |
 | `Q` or `Esc` | Quit |
-| `Up` / `Down` arrow | Scroll one verse at a time (best in a small window) |
+| `Up` / `Down` arrow | Scroll one verse at a time (best in a small window) - or, with the highlight on, move it |
+| `V` | Highlight a verse to keep your place - see below |
 | `?` | Look up a word - type it, press Enter, then any key to return to your place (clipboard untouched) |
 | `Backspace` | Go back to where you were reading before you jumped to another chapter |
 
@@ -96,6 +112,13 @@ original bracket notation, so pasted text stays faithful to the source.
 If your terminal doesn't support italics the words simply appear normal -
 nothing breaks.
 
+**Highlight the verse you're reading.** Press `V` and the first verse on the
+page gets a soft periwinkle band behind it, with its number in gold. `Up` /
+`Down` move the band one verse at a time and turn the page for you when it
+runs off the top or bottom. While it's on, `S` saves the highlighted verse
+straight away and `F` opens its notes, no picking needed. Press `V` again to
+turn it off.
+
 Tip: this reader is much nicer in a **tall, narrow terminal pane** - split
 your terminal vertically before running `bible`.
 
@@ -128,6 +151,11 @@ It saves the path as `"epub"` in `%USERPROFILE%\.lsm-verse.json`, next to
 your appid/token, which it leaves alone. From then on `verse`, `bible` and
 `savedverses` read from the EPUB, and api.lsm.org isn't contacted at all.
 `Set-BibleEpub ""` goes back to the API.
+
+**Subheadings.** The reader shows the Recovery Version's outline headings in
+gold above the verse each one introduces, with the verses it covers in grey
+(for example, `B. Spying Out the Land  2:1-24`). They come from the EPUB, so
+API mode has none.
 
 **Footnote markers.** In the reader, words that have a footnote or
 cross-reference get a small superscript, the same way the printed edition
@@ -166,8 +194,33 @@ one verse on the page has notes, it opens straight away. You get:
 A long note pages with `N`/`P` (or the arrow keys). Any other key takes you
 back to the same place in the chapter.
 
-`verse John 3:16` shows the markers too, plus a pointer to open the chapter
-in the reader to read them.
+**Reading the cross-references.** In the notes view press `X`. If the verse
+has one cross-reference it opens straight away; otherwise they're listed by
+the letter in their marker (the `a` in `¹ᵃ`) and you press one. You get the
+text of every verse it points to, each under its reference:
+
+```
+  cross-references                                             John 3:14
+  ───────────────────────────────────────────────────────────────────────
+
+  lifted  John 12:32, 34; 8:28
+
+  John 12:32
+   32  And I, if I be lifted up from the earth, will draw all men to Myself.
+
+  John 12:34
+   34  The crowd therefore answered Him, ...
+```
+
+Lists like `Gen. 1:6, 9, 11`, ranges, `cf.` references, `vv. 5-6` (same
+chapter) and one-chapter books (`Jude 15`) are all understood. Any key takes
+you back to the notes.
+
+`verse John 3:16` shows the markers too. When the verse has notes it waits
+for one key: `F` opens them right there (with `X` for the cross-references,
+same as in the reader), and closing them brings the verse back. Any other key
+returns you to the prompt. A lookup with no notes finishes straight away, as
+before.
 
 In EPUB mode references take the forms `John 3`, `John 3:16` and
 `John 3:16-18` (single-chapter books also take `Jude 5`). Lists like
